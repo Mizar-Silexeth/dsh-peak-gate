@@ -25,10 +25,10 @@
   "license": "BSD-3-Clause",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/windy-0-0/dsh-peak-gate.git"
+    "url": "git+https://github.com/Mizar-Silexeth/dsh-peak-gate.git"
   },
   "bugs": {
-    "url": "https://github.com/windy-0-0/dsh-peak-gate/issues"
+    "url": "https://github.com/Mizar-Silexeth/dsh-peak-gate/issues"
   },
   "dsh": {
     "bundle": {
