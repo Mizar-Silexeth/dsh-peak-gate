@@ -136,7 +136,7 @@ curl -X POST http://127.0.0.1:3080/dsh-peak-gate/release \
 ```bash
 # 热装配（免重启）：
 #   1. 把本目录放到任意位置（如 ~/plugins/dsh-peak-gate）
-#   2. 在 DSH 会话里调用 dev_install_package(dir=本目录绝对路径)
+#   2. 在 DSH 会话里调用 install-plugin(dir=本目录绝对路径)
 # 重启后由 profile 的 bundles 列表自动装配。
 ```
 
