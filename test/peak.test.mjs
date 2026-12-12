@@ -82,7 +82,7 @@ console.log('matchesGate —— 匹配规则（v0.4.2 起默认精确，模糊�
 const m = (provider, model) => matchesGate({ provider, model }, cfg)
 t('出厂默认：provider=deepseek-official → 命中', () => assert.equal(m('deepseek-official', 'deepseek-v4-flash'), true))
 t('出厂默认：provider=DeepSeek-Official（大小写不敏感）→ 命中', () => assert.equal(m('DeepSeek-Official', 'deepseek-chat'), true))
-t('⚠️ 回归（L-2026-09-24-02）：出厂默认不得命中 deepseek-web', () => assert.equal(m('deepseek-web', 'deepseek-reasoner'), false))
+t('⚠️ 回归（既往事故记录）：出厂默认不得命中 deepseek-web', () => assert.equal(m('deepseek-web', 'deepseek-reasoner'), false))
 t('⚠️ 回归：出厂默认不得命中裸 deepseek', () => assert.equal(m('deepseek', 'deepseek-chat'), false))
 t('provider=anthropic → 不命中', () => assert.equal(m('anthropic', 'claude-sonnet'), false))
 t('出厂默认：models=[] 时全模型命中', () => assert.equal(m('deepseek-official', 'anything-model'), true))
