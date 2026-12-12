@@ -3,7 +3,14 @@
 // 注意：必须先在环境中设置 DSH_HOME（模块在 import 时读取），且避免真实挂载 apply()。
 
 import assert from 'node:assert/strict'
-import { __internal } from '../lib/index.js'
+
+const DSH_HOME = process.env.DSH_HOME
+if (!DSH_HOME) {
+  console.error('必须设置 DSH_HOME（模块在 import 时读取）；拒绝让测试写入真实 ~/.dsh')
+  process.exit(1)
+}
+
+const { __internal } = await import('../lib/index.js')
 
 const {
   isPeakAt, nextReleaseAt, hhmm, matchesGate, compileMatcher, sanitizeConfig, sanitizeNetPark, mergeConfig,
@@ -202,6 +209,9 @@ t('netPark 默认值完整', () => {
   assert.equal(c.netPark.enabled, true)
   assert.equal(c.netPark.autoRetryMs, 15000)
   assert.equal(c.netPark.maxAttempts, 0)
+  assert.equal(c.netPark.deepPark.enabled, true)
+  assert.equal(c.netPark.deepPark.fastAttemptCap, 12)
+  assert.equal(c.netPark.deepPark.healthCheckIntervalMs, 60000)
 })
 t('netPark 部分更新保留其余字段（热更新不丢其他开关）', () => {
   const base = sanitizeConfig({ netPark: { autoRetryMs: 3000, match: { providers: ['deepseek'] } } })
@@ -210,6 +220,7 @@ t('netPark 部分更新保留其余字段（热更新不丢其他开关）', () 
   assert.equal(next.netPark.autoRetryMs, 3000, 'autoRetryMs 应被保留')
   assert.deepEqual(next.netPark.match.providers, ['deepseek'], 'match 应被保留')
   assert.deepEqual(next.netPark.codes, DEFAULT_CONFIG.netPark.codes)
+  assert.deepEqual(next.netPark.deepPark, DEFAULT_CONFIG.netPark.deepPark)
 })
 t('netPark.match 空数组 = 所有 provider（断网不分 provider）', () => {
   const c = sanitizeConfig(null)

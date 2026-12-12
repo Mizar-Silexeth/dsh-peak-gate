@@ -398,7 +398,7 @@ await t('放行一次：该对话在本轮内不再被挂起（不用反复点�
   const first = startCall({ sessionId: 'session:ggg777', text: '我在干活的长对话' })
   await sleep(120)
   const p = state().parks[0]
-  const r = release({ id: p.id }) // 就是徽章上的「放行」
+  const r = release({ id: p.id, action: 'release' }) // 徽章上的「放行本轮」
   assert.equal(r.released, 1)
   assert.equal(r.bypassed, 1, '放行也会给该对话加"本轮免拦"')
   await first.done
@@ -416,6 +416,18 @@ await t('放行一次：该对话在本轮内不再被挂起（不用反复点�
     assert.equal(state().parks.length, 0, `第 ${i + 2} 步不该再挂起`)
     await next.done
   }
+})
+
+await t('省略 action = 纯放行，不设本轮免拦（/wake 语义）', async () => {
+  resetBypass()
+  const call = startCall({ sessionId: 'session:pure-release', text: '只重试，不暗改免拦' })
+  await sleep(120)
+  const p = state().parks[0]
+  const r = release({ id: p.id })
+  assert.equal(r.released, 1)
+  assert.equal(r.bypassed, 0, '省略 action 不得施加本轮免拦')
+  await call.done
+  assert.equal(state().bypass.length, 0)
 })
 
 await t('放行只影响那个对话：别的对话照旧被挂起', async () => {
@@ -446,7 +458,7 @@ await t('免拦可手动撤销（undo=bypass 同时清掉本轮与忽略两类�
   resetBypass()
   const a = startCall({ sessionId: 'session:iii999', text: 'A' })
   await sleep(120)
-  assert.equal(release({ id: state().parks[0].id }).bypassed, 1, '放行 → 本轮免拦')
+  assert.equal(release({ id: state().parks[0].id, action: 'release' }).bypassed, 1, '放行本轮 → 本轮免拦')
   await a.done
 
   const b = startCall({ sessionId: 'session:jjj000', text: 'B' })

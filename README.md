@@ -25,6 +25,32 @@
 之后返回 `{ kind: 'retry' }`，让**同一轮对话原地重试**。取消挂起后若网络仍不通，会再次进入挂起
 （同一回合内次数递增，等待间隔按 15s → 30s → 60s 退避）。
 
+### 深度挂起（2026-12-08）
+
+快速重试达到 `maxAttempts` 后，插件不会直接终止会话，也不会继续高频重试，而是进入**深度挂起**：
+
+- 停止发送模型请求，只每隔 `healthCheckIntervalMs` 做一次轻量网络探测；
+- 真断网时持续等待，网络探测恢复后自动重试一次；
+- 网络可达但模型仍失败时停止自动重试，等待主人点「立即重试」或换 provider；
+- `maxAttempts=0` 在 `deepPark.enabled=true` 时回退到 `deepPark.fastAttemptCap`，不会绕过安全阀。
+
+配置示例：
+
+```json
+{
+  "netPark": {
+    "maxAttempts": 12,
+    "deepPark": {
+      "enabled": true,
+      "fastAttemptCap": 12,
+      "healthCheckUrl": "https://tokenrhythm.studio/v1/models",
+      "healthCheckIntervalMs": 60000,
+      "healthCheckTimeoutMs": 5000
+    }
+  }
+}
+```
+
 不会接管的情况（照常按原生失败流程处理，避免"无限挂起"）：
 
 | 失败码 | 含义 |
@@ -100,7 +126,8 @@ curl -X POST http://127.0.0.1:3080/dsh-peak-gate/release \
 - **不阻塞**：用户中止（AbortSignal）、插件停用/更新或总开关关闭时，挂起请求立即放行；
 - **无人值守**：网络挂起会自动重试，高峰挂起由低谷起点自动放行；
 - **安全阀**：只接管"网络类"失败；`maxAttempts` 可限制同一回合最多挂起几次（默认不限）；
-- **Web 徽章**：页面角落显示当前时段、放行倒计时、挂起计数；有挂起时出现「挂起列表 N」，
+- **Web 徽章**：贴在对话区正上方居中，配色取宿主皮肤变量（浅色皮肤=浅色卡片，暗色皮肤自动转深），
+  显示当前时段、放行倒计时、挂起计数；有挂起时出现「挂起列表 N」，
   可针对个别对话放行（见下）；网络挂起时显示「网络中断 · 已挂起 N 个请求 · 第 N 次 · mm:ss 后自动重试」；
 - **可配置**：匹配的 provider/model、高峰窗口、网络挂起参数均可热更新（≤15s 生效）。
 
@@ -123,7 +150,7 @@ curl -X POST http://127.0.0.1:3080/dsh-peak-gate/release \
   "match": { "providers": ["deepseek-official"], "models": [] },
   "windows": [[9, 12], [14, 18]],
   "weekendsValley": true,
-  "ui": { "position": "bottom-left" },
+  "ui": { "position": "chat-top" },
   "bypassMs": 600000,
   "netPark": {
     "enabled": true,
@@ -145,9 +172,62 @@ curl -X POST http://127.0.0.1:3080/dsh-peak-gate/release \
     "autoRetryMs": 15000,
     "maxAutoRetryMs": 60000,
     "maxAttempts": 0
+  },
+  "timing": {
+    "enabled": false,
+    "path": "~/.dsh/dsh-peak-gate-timing.jsonl",
+    "maxBytes": 8000000
   }
 }
 ```
+
+### 时序埋点 `timing`（排查"卡在哪一段"用，默认关闭）
+
+界面上的 **TPS 只统计「首字到达 → 收尾」**，所以一次「等了 4 分钟才出第一个字、出字后每秒 80 token」
+的请求，在界面上看起来 TPS 完全正常。要拆开这种卡顿，需要每个请求的分段计时：
+
+```bash
+# 开启（改运行态，无需重启宿主）
+curl -fsS -X PUT -H 'Content-Type: application/json' \
+  -d '{"timing":{"enabled":true}}' http://127.0.0.1:3080/dsh-peak-gate/config.json
+# 关掉
+curl -fsS -X PUT -H 'Content-Type: application/json' \
+  -d '{"timing":{"enabled":false}}' http://127.0.0.1:3080/dsh-peak-gate/config.json
+```
+
+每个模型请求落 **两行** JSONL：
+
+| 行 | 含义 |
+| --- | --- |
+| `phase:"dispatch"` | 闸门已放行、请求已发给适配器，**此刻还没有首字** |
+| `phase:"complete"` | 流结束，带完整分段计时与终态 |
+
+两行差集就是**当前正卡住的请求**：只有 `dispatch` 没有 `complete`，说明它还挂在首字之前或流中途。
+（只写结束行的设计会完全看不到这种情况——那正是最需要留痕的一次。）
+
+关键字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `gateMs` | 本插件闸门占用（高峰避让等）；非 0 = 卡在我们自己这里 |
+| `ttftMs` | 派发 → 首个 chunk；大 = 上游首字前排队/冷缓存重算 |
+| `streamMs` | 首字 → 收尾；大而 `chunks` 小 = 流中途长时间停顿 |
+| `stopReason` / `failureCode` | 终态与机器码（`stop`/`tool-calls`/`max-tokens`/`error`） |
+| `failureChars` | 错误报文**长度**（不是内容），用于判断报文规模 |
+| `aborted` / `outcome` | 消费者提前退出会标 `aborted:true` + `outcome:"closed-early"`，与"上游发了个短流就收尾"区分开 |
+
+**隐私红线**：日志里**没有任何自由文本**——不写提示词、不写工具参数、不写模型输出、也**不写错误报文原文**。
+这不是谨慎起见，而是必要：上游确实会把请求内容抄进错误文本（`llm-pi-ai/src/stream.ts:227` 造的
+`Tool call "<name>": <argumentsError>`，其 `argumentsError` 本身就含
+`"\n\nReceived arguments:\n" + 原始工具参数 JSON`）。落盘只有机器码 + 长度，
+并由测试用**字段白名单**钉死：新增任何字段都会先让测试变红，逼后来人正视"这字段会不会带出内容"。
+
+**体积闸门**：`maxBytes`（默认 8MB，下限 64KB）；超限先轮转成 `.jsonl.1` 再写，最多占两倍。
+本机有过磁盘写满事故（L-2026-11-25），诊断日志不允许无限增长。
+
+**关闭即真关闭**：`enabled:false` 时连 `Date`/`toISOString()` 都不求值——早期实现把记录构造写在
+开关判断之前，结果一个非法时间戳就能让该会话**每次模型请求**都抛 `RangeError` 而死（实测 5 条请求
+全灭），而开关是关着的、没人会去查它。教训：挂在必经之路上的诊断代码，故障面必须为零。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -156,7 +236,7 @@ curl -X POST http://127.0.0.1:3080/dsh-peak-gate/release \
 | `match.models` | 高峰要拦截的模型名（**默认精确相等**；空数组 = 全部） |
 | `windows` | 高峰窗口（北京时间，`[start, end)`），可自定义 |
 | `weekendsValley` | 周末全天按谷价 → 不拦截（官方 2026-08-23 起政策） |
-| `ui.position` | 徽章位置：`bottom-left` / `bottom-right` / `top-left` / `top-right` |
+| `ui.position` | 徽章位置：`chat-top`（默认，贴在对话区正上方居中，侧栏/右栏改宽自动跟随）/ `bottom-left` / `bottom-right` / `top-left` / `top-right` |
 | `bypassMs` | 「忽略 N 分钟」的免拦时长（毫秒，默认 600000 = 10 分钟；范围 1s–24h；**滑动续期**） |
 | `turnBypassMs` | 「放行本轮」的兜底时长（毫秒，默认 300000 = 5 分钟；回合正常结束时立即清除） |
 | `netPark.enabled` | 网络故障挂起开关（**独立**于上面的总开关；只关它，高峰避让照旧） |
@@ -216,10 +296,34 @@ curl -X POST http://127.0.0.1:3080/dsh-peak-gate/wake
 ## 测试
 
 ```bash
-DSH_HOME=$(mktemp -d) node test/peak.test.mjs      # 纯逻辑：峰谷判定/匹配/配置清洗/失败判定/退避（64 项）
-DSH_HOME=$(mktemp -d) node test/netpark.test.mjs   # 行为：挂起→retry、下游链不独吞、死通道判据、开关与上限（19 项）
-DSH_HOME=$(mktemp -d) node test/release.test.mjs   # 行为：身份标签、放行本轮、忽略免拦滑动续期与撤销（23 项）
+DSH_HOME=$(mktemp -d) node test/peak.test.mjs      # 纯逻辑：峰谷判定/匹配/配置清洗/失败判定/退避（65 项）
+DSH_HOME=$(mktemp -d) node test/netpark.test.mjs   # 行为：挂起→retry、下游链不独吞、死通道判据、开关与上限（22 项）
+DSH_HOME=$(mktemp -d) node test/release.test.mjs   # 行为：身份标签、放行本轮、忽略免拦滑动续期与撤销（24 项）
+node --test test/session-isolation-timing.test.mjs # 行为：会话隔离 + 时序埋点（12 项）
+node test/falsify.mjs                              # 反向验证：把实现逐条改坏，确认上面真的会红
 ```
+
+`falsify.mjs` 存在的理由：回归测试只有**看着它会红**才算数。它把实现复制到临时目录，
+一次改坏一处（去掉会话作用域 / 漏掉 dispatch 行 / 关掉开关却仍构造记录 /
+配置局部更新变浅合并 / 全局 clear 掉别人的退避计数 / 把报文原文铺进日志），
+逐条确认对应测试变红。改不动测试的探针会打印 `GREEN (test blind!)`——
+本轮就靠它抓到一个盲点（见下）。
+
+### 会话隔离（2026-12-10 修复）
+
+退避计数与"这一步已反复失败"的告警记账，键是
+`sessionId + turn + step + provider`（分隔符用 `U+0000`，且清理按 entry 里存的
+sessionId **等值比较**，不靠前缀匹配）。
+
+早期版本键里**没有 sessionId**，于是两个对话只要 turn/step/provider 相同就共用一份计数：
+A 会话的失败会把 B 会话直接推进深度挂起，或提前触发"建议换 provider"，
+而 B 自己一次都没失败过。这也是"两个对话同时卡住、时间线还不一样"的放大器之一。
+
+同批修掉的还有：`netCycles` / `staleSteps` 超过上限时**不再 `clear()` 全表**
+（键里加了 sessionId 后全表清会把所有会话正在爬的退避梯子一起清零，
+按 `capExceeded` 判据等于反向解除深度挂起、把已经故障的通道重新打成快重试风暴），
+改为按插入序淘汰最旧的一条；并在回合结束按会话清掉自己的两项计数。
+
 
 ## 注意
 

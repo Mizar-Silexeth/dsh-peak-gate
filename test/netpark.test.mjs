@@ -22,6 +22,13 @@ fs.writeFileSync(
     netPark: {
       autoRetryMs: 1000,
       maxAutoRetryMs: 1000,
+      deepPark: {
+        enabled: true,
+        fastAttemptCap: 12,
+        healthCheckUrl: 'https://health.invalid/generate_204',
+        healthCheckIntervalMs: 1000,
+        healthCheckTimeoutMs: 1000,
+      },
       // 测试里绝不能真去戳看门狗（那会真的重启浏览器）：指向一个必然拒绝连接的端口
       transportDead: { recoverUrl: 'http://127.0.0.1:9/not-a-watchdog' },
     },
@@ -305,8 +312,8 @@ await t('重新打开网络挂起 → 立刻恢复接管', async () => {
   assert.deepEqual(await pending, { kind: 'retry' })
 })
 
-await t('上限保护：maxAttempts=1 时第二次失败交回原生流程（不无限挂起）', async () => {
-  putConfig({ netPark: { maxAttempts: 1 } })
+await t('上限保护：deepPark 关闭时 maxAttempts=1 第二次失败交回原生流程', async () => {
+  putConfig({ netPark: { maxAttempts: 1, deepPark: { enabled: false } } })
   const { next } = passthroughNext()
   const first = onRequestError(transportPayload(11), next)
   await sleep(120)
@@ -318,8 +325,76 @@ await t('上限保护：maxAttempts=1 时第二次失败交回原生流程（不
   assert.equal(decision, undefined, '超过上限应放弃接管')
   assert.equal(second.wasCalled(), true)
 
-  const restored = putConfig({ netPark: { maxAttempts: 0 } })
-  assert.equal(restored.state.network.maxAttempts, 0)
+  putConfig({ netPark: { maxAttempts: 0, deepPark: { enabled: true } } })
+})
+
+const originalFetch = globalThis.fetch
+
+await t('深度挂起：网络不可达时只探测不重试，恢复后自动重试一次', async () => {
+  putConfig({ netPark: { maxAttempts: 1, deepPark: { enabled: true, healthCheckIntervalMs: 1000, healthCheckTimeoutMs: 1000 } } })
+  let calls = 0
+  globalThis.fetch = async () => ({ status: ++calls === 1 ? 503 : 204 })
+  try {
+    const first = onRequestError(transportPayload(100), passthroughNext().next)
+    await sleep(120)
+    wake()
+    assert.deepEqual(await first, { kind: 'retry' })
+
+    const started = Date.now()
+    const decision = await onRequestError(transportPayload(100), passthroughNext().next)
+    assert.deepEqual(decision, { kind: 'retry' }, '网络恢复后应自动重试')
+    assert.ok(Date.now() - started >= 900, '应等待下一次健康探测')
+    assert.equal(calls, 2, '只做两次轻量探测，没有反复打模型请求')
+    const s = state()
+    assert.equal(s.network.deepParks, 1)
+    assert.equal(s.network.parkedNow, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+await t('深度挂起：网络可达但模型仍失败时不自动重试，手动才重试', async () => {
+  putConfig({ netPark: { maxAttempts: 1, deepPark: { enabled: true, healthCheckUrl: 'https://health-2.invalid/generate_204', healthCheckIntervalMs: 1000, healthCheckTimeoutMs: 1000 } } })
+  let calls = 0
+  globalThis.fetch = async () => { calls += 1; return { status: 204 } }
+  try {
+    const first = onRequestError(transportPayload(101), passthroughNext().next)
+    await sleep(120)
+    wake()
+    assert.deepEqual(await first, { kind: 'retry' })
+
+    const pending = onRequestError(transportPayload(101), passthroughNext().next)
+    await sleep(150)
+    const during = state()
+    assert.equal(during.network.parkedNow, 1)
+    assert.equal(during.network.parked[0].deepPark, true)
+    assert.equal(during.network.parked[0].awaitingRecovery, false)
+    assert.equal(calls, 1, '网络可达时不得进入自动重试循环')
+    wake()
+    assert.deepEqual(await pending, { kind: 'retry' }, '主人手动点击才重试')
+    assert.equal(calls, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+await t('安全阀：maxAttempts=0 且 deepPark 开启时仍受 fastAttemptCap 限制', async () => {
+  putConfig({ netPark: { maxAttempts: 0, deepPark: { enabled: true, fastAttemptCap: 1, healthCheckUrl: 'https://health-3.invalid/generate_204', healthCheckIntervalMs: 1000, healthCheckTimeoutMs: 1000 } } })
+  globalThis.fetch = async () => ({ status: 204 })
+  try {
+    const first = onRequestError(transportPayload(102), passthroughNext().next)
+    await sleep(120)
+    wake()
+    assert.deepEqual(await first, { kind: 'retry' })
+
+    const pending = onRequestError(transportPayload(102), passthroughNext().next)
+    await sleep(150)
+    assert.equal(state().network.parked[0].deepPark, true, '0 不得绕过快速重试安全阀')
+    wake()
+    assert.deepEqual(await pending, { kind: 'retry' })
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
 
 console.log('下游链 —— 失败必须"通知"下游，不能被独吞（治看门狗收不到信号）')
